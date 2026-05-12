@@ -109,34 +109,83 @@ You are a security auditor assistant. For the above Semgrep findings and graph a
    - Provide overall risk severity and next steps recommendations.
 '''
 
+def _resolve_semgrep_configs(rules_dir: Path,
+                              exclude_patterns: List[str]):
+    import fnmatch
+
+    if not exclude_patterns:
+        return ['--config', str(rules_dir)], []
+
+    yaml_globs = []
+    rule_ids   = []
+
+    for pat in exclude_patterns:
+        if pat.endswith('.yaml') or pat.endswith('.yml') or '/' in pat or '\\' in pat:
+            yaml_globs.append(pat)
+        else:
+            rule_ids.append(pat)
+
+    config_args: List[str] = []
+
+    if yaml_globs and rules_dir.is_dir():
+        all_yamls = list(rules_dir.rglob('*.yaml')) + list(rules_dir.rglob('*.yml'))
+        kept, skipped = [], []
+        for yf in all_yamls:
+            yf_name = yf.name
+            yf_rel  = str(yf.relative_to(rules_dir))
+            excluded = any(
+                fnmatch.fnmatch(yf_name, gp) or fnmatch.fnmatch(yf_rel, gp)
+                for gp in yaml_globs
+            )
+            (skipped if excluded else kept).append(yf)
+
+        preview = [str(yf.relative_to(rules_dir)) for yf in skipped[:5]]
+        if skipped:
+            print(f"  [i] Excluding {len(skipped)} yaml file(s): {preview}"
+                  + (" ..." if len(skipped) > 5 else ""))
+        config_args = (
+            [arg for yf in kept for arg in ['--config', str(yf)]]
+            if kept else ['--config', str(rules_dir)]
+        )
+        if not kept:
+            print("  [!] All yaml files excluded — using full rules_dir as fallback")
+    else:
+        config_args = ['--config', str(rules_dir)]
+
+    excl_rule_args: List[str] = []
+    for rid in rule_ids:
+        excl_rule_args += ['--exclude-rule', rid]
+        print(f"  [i] Excluding rule id: {rid}")
+
+    return config_args, excl_rule_args
+
 def run_semgrep(project_dir: Path, report_dir: Path,
                 rules_dir: Path, output_filename: str,
                 exclude_patterns: List[str] = None) -> bool:
-    print(f"[+] Scanning with Semgrep in '{project_dir}' using rules '{rules_dir}'...")
+    print(f"[+] Scanning '{project_dir}' with rules '{rules_dir}'...")
     output_path = report_dir / output_filename
-    cmd = [
-        'semgrep',
-        '--timeout', '300',
-        '--timeout-threshold', '0',
-        '--max-target-bytes', '0',
-        '--config', str(rules_dir),
-        '--json',
-        '-o', str(output_path),
-    ]
-    if exclude_patterns:
-        for pat in exclude_patterns:
-            cmd += ['--exclude-rule', pat]
-        print(f"  [i] Excluding patterns: {exclude_patterns}")
-    
-    cmd.append(str(project_dir))
-    print(f"  [i] Running: {' '.join(cmd[:5])}...")
 
-    proc = subprocess.run(
-        cmd,
-        cwd=project_dir,
-        capture_output=True,
-        text=True
+    config_args, excl_rule_args = _resolve_semgrep_configs(
+        rules_dir, exclude_patterns or []
     )
+
+    cmd = (
+        ['semgrep',
+         '--timeout', '300',
+         '--timeout-threshold', '0',
+         '--max-target-bytes', '0',
+         '--json',
+         '-o', str(output_path),
+        ]
+        + config_args
+        + excl_rule_args
+        + [str(project_dir)]
+    )
+
+    config_preview = ' '.join(config_args[:4]) + (" ..." if len(config_args) > 4 else "")
+    print(f"  [i] cmd: semgrep ... {config_preview} "
+          f"{' '.join(excl_rule_args)} <project>")
+    proc = subprocess.run(cmd, cwd=project_dir, capture_output=True, text=True)
 
     if proc.returncode != 0:
         print(f"  [!] Semgrep warning/error: {proc.stderr[:200]}")
