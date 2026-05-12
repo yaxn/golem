@@ -445,42 +445,131 @@ def setup_chromadb(report_dir: Path) -> chromadb.Collection:
     )
     try:
         client.delete_collection("security_analysis")
-    except:
+    except Exception:
         pass
     return client.create_collection(name="security_analysis")
 
 
-def add_to_chromadb(collection: chromadb.Collection, findings: List[Dict], report_dir: Path) -> None:
+def add_to_chromadb(collection: chromadb.Collection, 
+                    findings: List[Dict], report_dir: Path,
+                    embed_model: str = "mxbai-embed-large") -> None:
+    """
+    Indexing input files from findings to ChromaDB from Ollama-embeds.
+    Each document is text from file, metadata from finding info.
+    Usage in RAG mode (--use-rag)
+    """
     src_dir = report_dir / 'src'
+    indexed = 0
     for idx, entry in enumerate(findings):
         src_file = src_dir / Path(entry['finding']['file']).name
         if not src_file.exists():
             continue
-        content = src_file.read_text()
-        resp = ollama.embed(model="mxbai-embed-large", input=content)
-        raw = resp.get('embeddings') or resp.get('data', [])[0]['embeddings']
-        if raw and isinstance(raw[0], (list, tuple)):
-            emb_batch = raw
-        else:
-            emb_batch = [raw]
+        content = src_file.read_text(errors='replace')
+        try:
+            resp = ollama.embed(model=embed_model, input=content)
+            raw = resp.get('embeddings') or resp.get('data', [])[0]['embeddings']
+            emb_batch = [raw] if raw and not isinstance(raw[0], (list, tuple)) else raw
+        except Exception as e:
+            print(f"  [!] Embedding failed for {src_file.name}: {e}")
+            continue
         collection.add(
             ids=[f"finding_{idx}"],
             embeddings=emb_batch,
             documents=[content],
             metadatas=[{
                 "file": entry['finding']['file'],
-                "line": entry['finding']['line'],
-                "function": entry['function'],
-                "rule_id": entry['finding'].get('rule_id','N/A')
+                "line": str(entry['finding']['line']),
+                "function": entry.get('function') or '',
+                "rule_id": entry['finding'].get('rule_id', 'N/A')
             }]
         )
+        indexed += 1
+    print(f"[+] ChromaDB: indexed {indexed} documents")
 
 
-def retrieve_context(collection: chromadb.Collection, query: str, n_results: int = 3) -> List[str]:
-    resp = ollama.embed(model="mxbai-embed-large", input=query)
-    q_emb = resp.get('embeddings') or resp.get('data', [])[0]['embeddings']
-    results = collection.query(query_embeddings=[q_emb], n_results=n_results)
-    return results['documents'][0]
+def retrieve_context(collection: chromadb.Collection,
+                     query: str,
+                     n_results: int = 3,
+                     embed_model: str = "mxbai-embed-large") -> List[str]:
+    """
+    Find in ChromaDB most relevant code fragment for current findings.
+    Return list of line-document (source code).
+    Usage in rag-mode for reach prompt.
+    """
+    try:
+        resp = ollama.embed(model=embed_model, input=query)
+        q_emb = resp.get('embeddings') or resp.get('data', [])[0]['embeddings']
+        results = collection.query(query_embeddings=[q_emb], n_results=n_results)
+        return results['documents'][0]
+    except Exception as e:
+        print(f"  [!] RAG retrieval failed: {e}")
+        return []
+
+
+def build_rag_enriched_content(
+    report_dir: Path,
+    findings: List[Dict],
+    collection: chromadb.Collection,
+    lang: str = "en",
+    embed_model: str = "mxbai-embed-large",
+    n_results: int = 2,
+) -> str:
+    """
+    Build prompt with RAG-enchantment:
+    for each findings took from ChromaDB most relevant
+    fragment code and include these into prompt instead of fully source.
+
+    This mostly smarted that --include-sources:
+    RAG uses only code in security warnings.
+    This feature decrease token count with high relevant.
+    """
+    content = "# RAG-Enriched Security Analysis\n\n"
+    content += f"## Semgrep Findings ({len(findings)} total)\n\n"
+
+    if findings:
+        content += "| # | File | Line | Function | Rule |\n"
+        content += "|---|------|------|----------|------|\n"
+        for i, e in enumerate(findings, 1):
+            fn = e.get("function", "N/A")
+            rule = e['finding'].get('rule_id', 'N/A')
+            content += (
+                f"| {i} | {Path(e['finding']['file']).name} | {e['finding']['line']} "
+                f"| {fn} | {rule} |\n"
+            )
+        content += "\n"
+
+    content += "## Relevant Code Context (RAG)\n\n"
+    for i, entry in enumerate(findings, 1):
+        query = (
+            f"function {entry.get('function', '')} "
+            f"line {entry['finding']['line']} "
+            f"rule {entry['finding'].get('rule_id', '')}"
+        )
+        docs = retrieve_context(collection, query,
+                                n_results=n_results,
+                                embed_model=embed_model)
+        if docs:
+            content += f"### Finding #{i} — {entry.get('function', 'N/A')}\n"
+            for j, doc in enumerate(docs, 1):
+                # Берём только ±20 строк вокруг finding line из найденного документа
+                lines = doc.splitlines()
+                target = entry['finding']['line'] - 1
+                start = max(0, target - 15)
+                end   = min(len(lines), target + 15)
+                snippet = "\n".join(
+                    f"{k+1:4d} | {lines[k]}" for k in range(start, end)
+                )
+                content += f"```c\n{snippet}\n```\n\n"
+
+    content += (
+        "## Analysis Task\n"
+        "For each finding, using the code context above:\n"
+        "1. **Executive Summary** — vulnerability class, affected function\n"
+        "2. **Decision Table** — reachable? sanitized? Verdict\n"
+        "3. **Remediation** — concrete fix\n"
+        "4. **Conclusion** — risk level\n"
+    )
+    return content
 
 
 def send_to_ollama(
@@ -553,46 +642,60 @@ def send_to_llamacpp(
     include_sources: bool = False,
     timeout: int = DEFAULT_LLM_TIMEOUT,
     simplify_graphs: bool = True,
+    use_rag: bool = False,
+    rag_embed_model: str = "mxbai-embed-large",
+    rag_n_results: int = 2,
 ) -> str:
-    health_url = f"{base_url.rstrip('/')}/health"
-    try:
-        r = requests.get(health_url, timeout=10)
-        print(f"[+] llama-cpp server is up at {base_url} (status: {r.status_code})")
-    except requests.RequestException:
-        # if /health not present
+    
+    for check_url in [f"{base_url.rstrip('/')}/health",
+                        f"{base_url.rstrip('/')}/v1/models"]:
         try:
-            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            r = requests.get(f"{base_url.rstrip('/')}/v1/models",
-                             headers=headers, timeout=10)
-            print(f"[+] llama-cpp server is up at {base_url}")
-        except requests.RequestException as e:
-            raise ConnectionError(
-                f"Cannot reach llama-cpp server at {base_url}.\n"
-                f"Start it with: python -m llama_cpp.server --model <model.gguf> "
-                f"--host 0.0.0.0 --port 8080\n"
-                f"Error: {e}"
-            )
-
-    analysis_content = _build_report_content(
-        report_dir, findings, 
-        include_sources=include_sources,
-        simplify_graphs=simplify_graphs
+            h = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            r = requests.get(check_url, headers=h, timeout=10)
+            print(f"[+] llama-cpp OK at {base_url} (HTTP {r.status_code})")
+            break
+        except requests.RequestException:
+            continue
+    else:
+        raise ConnectionError(
+            f"Cannot reach llama-cpp at {base_url}.\n"
+            f"Start: python -m llama_cpp.server --model <file.gguf> "
+            f"--host 0.0.0.0 --port 8080 --n_ctx 8192"
         )
+
     system_prompt = get_system_prompt(lang)
+
+    if use_rag:
+        print(f"[+] RAG mode: building ChromaDB index (embed={rag_embed_model})...")
+        collection = setup_chromadb(report_dir)
+        add_to_chromadb(collection, findings, report_dir, embed_model=rag_embed_model)
+        analysis_content = build_rag_enriched_content(
+            report_dir, findings, collection,
+            lang=lang, embed_model=rag_embed_model, n_results=rag_n_results
+        )
+    else:
+        analysis_content = _build_report_content(
+            report_dir, findings,
+            include_sources=include_sources,
+            simplify_graphs=simplify_graphs
+        )
 
     est_chars = len(system_prompt) + len(analysis_content)
     est_tokens = est_chars // 4
-    print(f"[+] Prompt: ~{est_chars:,} chars (~{est_tokens:,} tokens estimated)")
+    print(f"[+] Prompt: ~{est_chars:,} chars (~{est_tokens:,} tokens)")
     if est_tokens > max_tokens * 0.8:
         print(
-            f"  [!] Prompt (~{est_tokens} tok) is >80% max_tokens ({max_tokens}).\n"
-            f"      Fix: increase --n_ctx and --llamacpp-max-tokens on server\n"
-            f"      or decrease Semgrep rules count (--semgrep-exclude)."
+            f"  [!] Prompt (~{est_tokens} tok) > 80% max_tokens ({max_tokens}).\n"
+            f"      Solutions:\n"
+            f"      1. Increase --n_ctx on server + --llamacpp-max-tokens\n"
+            f"      2. Use --use-rag (отправляет только релевантные фрагменты)\n"
+            f"      3. Use --max-findings N (анализировать только N findings)\n"
+            f"      4. Use --semgrep-exclude (меньше правил = меньше findings)"
         )
 
-    headers = {"Content-Type": "application/json"}
+    req_headers = {"Content-Type": "application/json"}
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        req_headers["Authorization"] = f"Bearer {api_key}"
 
     payload = {
         "model": model,
@@ -608,7 +711,7 @@ def send_to_llamacpp(
     print(f"[+] Sending analysis to llama-cpp ({base_url}), model='{model}', lang='{lang}', max-tokens='{max_tokens}'...")
     response = requests.post(
         f"{base_url.rstrip('/')}/v1/chat/completions",
-        headers=headers,
+        headers=req_headers,
         json=payload,
         timeout=timeout,
     )
@@ -618,8 +721,9 @@ def send_to_llamacpp(
     finish = data.get("choices", [{}])[0].get("finish_reason", "")
     if finish == "length":
         print(
-            "  [!] finish_reason=length: response was cropped!\n"
-            "      Increase --n_ctx and --llamacpp-max-tokens."
+            "  [!] finish_reason=length: ответ обрезан!\n"
+            "      Increase --n_ctx on server + --llamacpp-max-tokens\n"
+            "      or use --use-rag to reduce prompt size."
         )
 
     analysis = data["choices"][0]["message"]["content"].strip()
@@ -628,7 +732,7 @@ def send_to_llamacpp(
 
     out_path = report_dir / "llamacpp_analysis.md"
     out_path.write_text(analysis, encoding="utf-8")
-    print(f"[+] llama-cpp analysis saved → {out_path.name}")
+    print(f"[+] llama-cpp analysis saved to {out_path.name}")
     return str(out_path)
 
 def _truncate(text: str, max_chars: int, label: str = "") -> str:
@@ -638,12 +742,47 @@ def _truncate(text: str, max_chars: int, label: str = "") -> str:
     marker = f"\n\n... [{label} TRUNCATED {len(text):,} → {max_chars:,} chars] ...\n\n"
     return text[:half] + marker + text[-half:]
 
+def simplify_dot_graph(dot_content: str, max_nodes: int = MAX_DOT_NODES, max_edges: int = MAX_DOT_EDGES) -> str:
+    try:
+        graphs = pydot.graph_from_dot_file(io.StringIO(dot_content))
+        if not graphs:
+            return dot_content[:1000] + "\n... [GRAPH TOO COMPLEX]"
+        
+        graph = graphs[0]
+        nodes = graph.get_nodes()
+        edges = graph.get_edges()
+        
+        if len(nodes) <= max_nodes and len(edges) <= max_edges:
+            return dot_content
+        
+        # Make simplified version
+        simplified = pydot.Dot(graph_type='digraph')
+        simplified.set_label(f"Simplified graph ({len(nodes)} nodes → {max_nodes})")
+        
+        # take first N nodes
+        for node in nodes[:max_nodes]:
+            simplified.add_node(node)
+        
+        # take only selected edges
+        selected_names = {n.get_name() for n in nodes[:max_nodes]}
+        edge_count = 0
+        for edge in edges:
+            if edge_count >= max_edges:
+                break
+            if edge.get_source() in selected_names and edge.get_destination() in selected_names:
+                simplified.add_edge(edge)
+                edge_count += 1
+        
+        return simplified.to_string()
+    except:
+        return dot_content[:2000] + "\n... [ERROR PARSING GRAPH]"
+
 def _build_report_content(
     report_dir: Path, 
     findings: List[Dict],
     include_sources: bool = False,
-    max_dot_chars: int = 8_000,
-    max_src_chars: int = 6_000,
+    max_dot_chars: int = 4_000,
+    max_src_chars: int = 3_000,
     simplify_graphs: bool = True,
     ) -> str:
     content = "# Security Analysis Report\n\n"
@@ -664,9 +803,10 @@ def _build_report_content(
         content += "|---|------|------|----------|------|\n"
         for i, e in enumerate(findings, 1):
             fn = e.get("function", "N/A")
+            rule = e['finding'].get('rule_id', 'N/A')
             content += (
-                f"| {i} | {e['finding']['file']} | {e['finding']['line']} "
-                f"| {fn} | {e['finding'].get('rule_id', 'N/A')} |\n"
+                f"| {i} | {Path(e['finding']['file']).name} | {e['finding']['line']} "
+                f"| {fn} | {rule} |\n"
             )
         content += "\n"
     else:
@@ -688,39 +828,62 @@ def _build_report_content(
     # Embed CFG slices
     sl_dir = report_dir / "dot_slices"
     if sl_dir.exists():
+        content += "## CFG Slices (Relevant Code Paths)\n\n"
         dots = sorted(sl_dir.glob("*.dot"))
-        if dots:
-            content += "## CFG Slices\n\n"
-            per = max(max_dot_chars // len(dots), 800)
-            for sl in dots:
-                raw = sl.read_text(errors='ignore')
-                content += f"### {sl.name}\n```dot\n"
-                content += _truncate(raw, per, sl.name)
-                content += "\n```\n\n"
+        for sl in dots:
+            raw = sl.read_text(errors='ignore')
+            if simplify_graphs:
+                raw = simplify_dot_graph(raw, max_nodes=30, max_edges=50)
+            content += f"### {sl.name}\n```dot\n"
+            content += _truncate(raw, max_dot_chars // 2, sl.name)
+            content += "\n```\n\n"
 
     # Embed source files
     if include_sources:
         src_d = report_dir / "src"
         if src_d.exists():
-            srcs = sorted(f for f in src_d.glob("*") if f.is_file())
+            srcs = list(src_d.glob("*"))
             if srcs:
-                content += "## Source Files\n\n"
-                per = max(max_src_chars // len(srcs), 400)
+                content += "## Source Files (Key Snippets)\n\n"
                 for src in srcs:
                     raw = src.read_text(errors='ignore')
-                    content += f"### {src.name}\n```c\n"
-                    content += _truncate(raw, per, src.name)
-                    content += "\n```\n\n"
+                    # Show only found 
+                    lines = raw.splitlines()
+                    interesting_lines = set()
+                    for entry in findings:
+                        if Path(entry['finding']['file']).name == src.name:
+                            line_no = entry['finding']['line']
+                            start = max(0, line_no - 10)
+                            end = min(len(lines), line_no + 10)
+                            interesting_lines.update(range(start, end))
+                    
+                    if interesting_lines:
+                        snippet = []
+                        for i in sorted(interesting_lines):
+                            snippet.append(f"{i+1:4d} | {lines[i]}")
+                        content += f"### {src.name} (around findings)\n```c\n"
+                        content += "\n".join(snippet)
+                        content += "\n```\n\n"
 
     # Analysis instructions
     content += (
         "## Analysis Task\n"
-        "For each finding:\n"
-        "1. **Executive Summary** — vulnerability class and affected function\n"
-        "2. **Decision Table** — reachable? sanitized? "
-        "Verdict: True Positive / False Positive / Manual Review\n"
-        "3. **Remediation** — concrete fix recommendation\n"
-        "4. **Conclusion** — overall risk level\n"
+        "For each finding, provide:\n"
+        "1. **Executive Summary** - vulnerability type and affected function\n"
+        "2. **Decision Table**\n\n"
+        "| # | Function | Reachable? | Sanitized? | Verdict |\n"
+        "|---|----------|------------|------------|---------|\n"
+    )
+
+    for i, entry in enumerate(findings, 1):
+        content += f"| {i} | {entry.get('function', 'N/A')} | ? | ? | ? |\n"
+
+    content += (
+        "\nWhere:\n"
+        "- **Reachable?** Can untrusted input reach this line?\n"
+        "- **Sanitized?** Any validation/checks before vulnerable code?\n"
+        "- **Verdict**: True Positive / False Positive / Manual Review\n\n"
+        "3. **Conclusion** - Overall risk severity and remediation priorities\n"
     )
     return content
 
@@ -863,6 +1026,31 @@ def build_parser() -> argparse.ArgumentParser:
     llm_g.add_argument(
         '--no-simplify-graphs', dest='simplify_graphs', action='store_false',
         help='Disable graph simplification (may increase token usage)'
+    )
+    llm_g.add_argument(
+        '--max-findings', type=int, default=0, metavar='N',
+        help=(
+            'Analyze only first N findings (0 = all).\n'
+            'USe for decrease token count.'
+        )
+    )
+    llm_g.add_argument(
+        '--use-rag', action='store_true', default=False,
+        help=(
+            'RAG mode: ChromaDB + Ollama instead of full graphs or source.\n'
+            'For each finding uses only relevant code fragment.\n'
+            'Token economy compare of --include-sources.\n'
+            'Need running Ollama with model --rag-embed-model.\n'
+            'Рекомендуется при >20 findings или project > 50 файлов.'
+        )
+    )
+    llm_g.add_argument(
+        '--rag-embed-model', default='mxbai-embed-large', metavar='MODEL',
+        help='Ollama embedding model for RAG (default: mxbai-embed-large)'
+    )
+    llm_g.add_argument(
+        '--rag-n-results', type=int, default=2, metavar='N',
+        help='RAG-document count for each finding (default: 2)'
     )
 
     # Ollama
@@ -1026,14 +1214,23 @@ def main():
     print(f"[+] rag_inputs.json: {len(summary)} entries")
 
     # Step 4. LLM Analyze
-    print(f"\x1b[93m[*] Running LLM analysis (mode={args.mode}, lang={args.lang})...\x1b[0m")
+
+    # Cut findings for LLM (--max-findings)
+    llm_summary = summary
+    if args.max_findings and args.max_findings > 0 and len(summary) > args.max_findings:
+        print(f"\x1b[93m[i] --max-findings {args.max_findings}: "
+              f"trimming {len(summary)} → {args.max_findings} findings for LLM\x1b[0m")
+        llm_summary = summary[:args.max_findings]
+
+    print(f"\x1b[93m[*] Running LLM analysis (mode={args.mode}, lang={args.lang}, "
+          f"findings={len(llm_summary)}, rag={args.use_rag})...\x1b[0m")
     report_path: Optional[str] = None
     
     try:
         if args.mode == 'gpt':
             report_path = send_to_gpt(
                 report_dir, 
-                summary, 
+                llm_summary, 
                 lang=args.lang,
                 include_sources=args.include_sources,
                 timeout=args.llm_timeout,
@@ -1041,7 +1238,7 @@ def main():
                 )
         elif args.mode == 'ollama':
             report_path = send_to_ollama(
-                report_dir, summary, 
+                report_dir, llm_summary, 
                 model=args.ollama_model,
                 base_url=args.ollama_url,
                 lang=args.lang,
@@ -1051,7 +1248,7 @@ def main():
                 )
         elif args.mode == 'llamacpp':
             report_path = send_to_llamacpp(
-                report_dir, summary,
+                report_dir, llm_summary,
                 base_url=args.llamacpp_url,
                 api_key=args.llamacpp_key,
                 model=args.llamacpp_model,
@@ -1060,16 +1257,19 @@ def main():
                 temperature=args.llamacpp_temperature,
                 include_sources=args.include_sources,
                 timeout=args.llm_timeout,
-                simplify_graphs=args.simplify_graphs
+                simplify_graphs=args.simplify_graphs,
+                use_rag=args.use_rag,
+                rag_embed_model=args.rag_embed_model,
+                rag_n_results=args.rag_n_results,
                 )
         else: # local
-            report_path = generate_local_report(report_dir, summary)
+            report_path = generate_local_report(report_dir, llm_summary)
             print("\x1b[93m[*] No super-intelligence (even AGI achieved in-house) have been passed.. just creating files and leaving!\x1b[0m")    
 
     except Exception as e:
         print(f"\x1b[91m[ERROR] LLM backend failed: {e}\x1b[0m")
         print("\x1b[93m[*] Falling back to local report generation...\x1b[0m")
-        report_path = generate_local_report(report_dir, summary)
+        report_path = generate_local_report(report_dir, llm_summary)
 
     # Step 5. Copy result TODO use pandoc
     if report_path:
