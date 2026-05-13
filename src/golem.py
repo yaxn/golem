@@ -411,6 +411,7 @@ def copy_source_files(findings: list, project_dir: Path, report_dir: Path) -> No
 # ---------------------------------------------------------------------------
 
 def _truncate(text: str, max_chars: int, label: str = "") -> str:
+    """Truncate text keeping head and tail, inserting a marker in the middle."""
     if len(text) <= max_chars:
         return text
     half = max_chars // 2
@@ -418,6 +419,10 @@ def _truncate(text: str, max_chars: int, label: str = "") -> str:
     return text[:half] + marker + text[-half:]
 
 def simplify_dot_graph(dot_content: str, max_nodes: int = MAX_DOT_NODES, max_edges: int = MAX_DOT_EDGES) -> str:
+    """
+    Reduce a DOT graph to at most max_nodes/max_edges for LLM consumption.
+    Falls back to raw truncation if pydot cannot parse the content.
+    """
     try:
         graphs = pydot.graph_from_dot_file(io.StringIO(dot_content))
         if not graphs:
@@ -460,6 +465,13 @@ def _build_report_content(
     max_src_chars: int = 3_000,
     simplify_graphs: bool = True,
     ) -> str:
+    """
+    Build the LLM prompt text.
+
+    By default (include_sources=False) only the findings table and
+    simplified DOT graphs are included — safe for 4k-8k context models.
+    Pass include_sources=True only for large-context models (GPT-4, 32k+).
+    """
     content = "# Security Analysis Report\n\n"
     # List all received files
     content += "## Files Received\n\n"
@@ -487,7 +499,7 @@ def _build_report_content(
     else:
         content += "_No findings to analyze._\n\n"
 
-    # Embed call graphs
+    # Call graphs
     cg_dir = report_dir / "callgraphs"
     if cg_dir.exists():
         dots = sorted(cg_dir.glob("*.dot"))
@@ -496,22 +508,26 @@ def _build_report_content(
             per = max(max_dot_chars // len(dots), 800)
             for cg in dots:
                 raw = cg.read_text(errors='ignore')
+                if simplify_graphs:
+                    raw = simplify_dot_graph(raw, max_nodes=30, max_edges=50)
                 content += f"### {cg.name}\n```dot\n"
                 content += _truncate(raw, per, cg.name)
                 content += "\n```\n\n"
 
-    # Embed CFG slices
+    # CFG slices
     sl_dir = report_dir / "dot_slices"
     if sl_dir.exists():
-        content += "## CFG Slices (Relevant Code Paths)\n\n"
         dots = sorted(sl_dir.glob("*.dot"))
-        for sl in dots:
-            raw = sl.read_text(errors='ignore')
-            if simplify_graphs:
-                raw = simplify_dot_graph(raw, max_nodes=30, max_edges=50)
-            content += f"### {sl.name}\n```dot\n"
-            content += _truncate(raw, max_dot_chars // 2, sl.name)
-            content += "\n```\n\n"
+        if dots:
+            content += "## CFG Slices (Relevant Code Paths)\n\n"
+            per = max((max_dot_chars // 2) // len(dots), 400)
+            for sl in dots:
+                raw = sl.read_text(errors='ignore')
+                if simplify_graphs:
+                    raw = simplify_dot_graph(raw, max_nodes=30, max_edges=50)
+                content += f"### {sl.name}\n```dot\n"
+                content += _truncate(raw, per, sl.name)
+                content += "\n```\n\n"
 
     # Embed source files
     if include_sources:
@@ -524,20 +540,18 @@ def _build_report_content(
                     raw = src.read_text(errors='ignore')
                     # Show only found 
                     lines = raw.splitlines()
-                    interesting_lines = set()
+                    interesting: Set[int] = set()
                     for entry in findings:
                         if Path(entry['finding']['file']).name == src.name:
                             line_no = entry['finding']['line']
-                            start = max(0, line_no - 10)
-                            end = min(len(lines), line_no + 10)
-                            interesting_lines.update(range(start, end))
-                    
-                    if interesting_lines:
-                        snippet = []
-                        for i in sorted(interesting_lines):
-                            snippet.append(f"{i+1:4d} | {lines[i]}")
-                        content += f"### {src.name} (around findings)\n```c\n"
-                        content += "\n".join(snippet)
+                            start   = max(0, line_no - 10)
+                            end     = min(len(lines), line_no + 10)
+                            interesting.update(range(start, end))
+                    if interesting:
+                        snippet = [f"{i+1:4d} | {lines[i]}"
+                                   for i in sorted(interesting)]
+                        content += f"### {src.name}\n```c\n"
+                        content += _truncate("\n".join(snippet), max_src_chars, src.name)
                         content += "\n```\n\n"
 
     # Analysis instructions
@@ -556,7 +570,7 @@ def _build_report_content(
     content += (
         "\nWhere:\n"
         "- **Reachable?** Can untrusted input reach this line?\n"
-        "- **Sanitized?** Any validation/checks before vulnerable code?\n"
+        "- **Sanitized?** Any validation/checks before the vulnerable code?\n"
         "- **Verdict**: True Positive / False Positive / Manual Review\n\n"
         "3. **Conclusion** - Overall risk severity and remediation priorities\n"
     )
