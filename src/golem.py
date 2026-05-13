@@ -407,6 +407,162 @@ def copy_source_files(findings: list, project_dir: Path, report_dir: Path) -> No
 
 
 # ---------------------------------------------------------------------------
+# Prompt helpers
+# ---------------------------------------------------------------------------
+
+def _truncate(text: str, max_chars: int, label: str = "") -> str:
+    if len(text) <= max_chars:
+        return text
+    half = max_chars // 2
+    marker = f"\n\n... [{label} TRUNCATED {len(text):,} → {max_chars:,} chars] ...\n\n"
+    return text[:half] + marker + text[-half:]
+
+def simplify_dot_graph(dot_content: str, max_nodes: int = MAX_DOT_NODES, max_edges: int = MAX_DOT_EDGES) -> str:
+    try:
+        graphs = pydot.graph_from_dot_file(io.StringIO(dot_content))
+        if not graphs:
+            return dot_content[:1000] + "\n... [GRAPH TOO COMPLEX]"
+        
+        graph = graphs[0]
+        nodes = graph.get_nodes()
+        edges = graph.get_edges()
+        
+        if len(nodes) <= max_nodes and len(edges) <= max_edges:
+            return dot_content
+        
+        # Make simplified version
+        simplified = pydot.Dot(graph_type='digraph')
+        simplified.set_label(f"Simplified graph ({len(nodes)} nodes → {max_nodes})")
+        
+        # take first N nodes
+        for node in nodes[:max_nodes]:
+            simplified.add_node(node)
+        
+        # take only selected edges
+        selected_names = {n.get_name() for n in nodes[:max_nodes]}
+        edge_count = 0
+        for edge in edges:
+            if edge_count >= max_edges:
+                break
+            if edge.get_source() in selected_names and edge.get_destination() in selected_names:
+                simplified.add_edge(edge)
+                edge_count += 1
+        
+        return simplified.to_string()
+    except:
+        return dot_content[:2000] + "\n... [ERROR PARSING GRAPH]"
+
+def _build_report_content(
+    report_dir: Path, 
+    findings: List[Dict],
+    include_sources: bool = False,
+    max_dot_chars: int = 4_000,
+    max_src_chars: int = 3_000,
+    simplify_graphs: bool = True,
+    ) -> str:
+    content = "# Security Analysis Report\n\n"
+    # List all received files
+    content += "## Files Received\n\n"
+    for subdir in ["src", "callgraphs", "dot_slices"]:
+        content += f"### {subdir}\n"
+        for f in sorted((report_dir / subdir).glob("*")):
+            if f.is_file():
+                content += f"- {f.name}\n"
+        content += "\n"
+
+    # Semgrep findings table
+    content += "## Semgrep Findings\n\n"
+
+    if findings:
+        content += "| # | File | Line | Function | Rule |\n"
+        content += "|---|------|------|----------|------|\n"
+        for i, e in enumerate(findings, 1):
+            fn = e.get("function", "N/A")
+            rule = e['finding'].get('rule_id', 'N/A')
+            content += (
+                f"| {i} | {Path(e['finding']['file']).name} | {e['finding']['line']} "
+                f"| {fn} | {rule} |\n"
+            )
+        content += "\n"
+    else:
+        content += "_No findings to analyze._\n\n"
+
+    # Embed call graphs
+    cg_dir = report_dir / "callgraphs"
+    if cg_dir.exists():
+        dots = sorted(cg_dir.glob("*.dot"))
+        if dots:
+            content += "## Call Graphs\n\n"
+            per = max(max_dot_chars // len(dots), 800)
+            for cg in dots:
+                raw = cg.read_text(errors='ignore')
+                content += f"### {cg.name}\n```dot\n"
+                content += _truncate(raw, per, cg.name)
+                content += "\n```\n\n"
+
+    # Embed CFG slices
+    sl_dir = report_dir / "dot_slices"
+    if sl_dir.exists():
+        content += "## CFG Slices (Relevant Code Paths)\n\n"
+        dots = sorted(sl_dir.glob("*.dot"))
+        for sl in dots:
+            raw = sl.read_text(errors='ignore')
+            if simplify_graphs:
+                raw = simplify_dot_graph(raw, max_nodes=30, max_edges=50)
+            content += f"### {sl.name}\n```dot\n"
+            content += _truncate(raw, max_dot_chars // 2, sl.name)
+            content += "\n```\n\n"
+
+    # Embed source files
+    if include_sources:
+        src_d = report_dir / "src"
+        if src_d.exists():
+            srcs = list(src_d.glob("*"))
+            if srcs:
+                content += "## Source Files (Key Snippets)\n\n"
+                for src in srcs:
+                    raw = src.read_text(errors='ignore')
+                    # Show only found 
+                    lines = raw.splitlines()
+                    interesting_lines = set()
+                    for entry in findings:
+                        if Path(entry['finding']['file']).name == src.name:
+                            line_no = entry['finding']['line']
+                            start = max(0, line_no - 10)
+                            end = min(len(lines), line_no + 10)
+                            interesting_lines.update(range(start, end))
+                    
+                    if interesting_lines:
+                        snippet = []
+                        for i in sorted(interesting_lines):
+                            snippet.append(f"{i+1:4d} | {lines[i]}")
+                        content += f"### {src.name} (around findings)\n```c\n"
+                        content += "\n".join(snippet)
+                        content += "\n```\n\n"
+
+    # Analysis instructions
+    content += (
+        "## Analysis Task\n"
+        "For each finding, provide:\n"
+        "1. **Executive Summary** - vulnerability type and affected function\n"
+        "2. **Decision Table**\n\n"
+        "| # | Function | Reachable? | Sanitized? | Verdict |\n"
+        "|---|----------|------------|------------|---------|\n"
+    )
+
+    for i, entry in enumerate(findings, 1):
+        content += f"| {i} | {entry.get('function', 'N/A')} | ? | ? | ? |\n"
+
+    content += (
+        "\nWhere:\n"
+        "- **Reachable?** Can untrusted input reach this line?\n"
+        "- **Sanitized?** Any validation/checks before vulnerable code?\n"
+        "- **Verdict**: True Positive / False Positive / Manual Review\n\n"
+        "3. **Conclusion** - Overall risk severity and remediation priorities\n"
+    )
+    return content
+
+# ---------------------------------------------------------------------------
 # ChromaDB helpers — CHANGED: support both local (PersistentClient) and
 # remote (HttpClient) ChromaDB.  Used by Ollama RAG mode.
 # ---------------------------------------------------------------------------
@@ -486,91 +642,6 @@ def _add_to_chroma(
         indexed += 1
     print(f"[+] ChromaDB: indexed {indexed} documents")
     return indexed
-
-
-def retrieve_context(collection: chromadb.Collection,
-                     query: str,
-                     n_results: int = 3,
-                     embed_model: str = "mxbai-embed-large") -> List[str]:
-    """
-    Find in ChromaDB most relevant code fragment for current findings.
-    Return list of line-document (source code).
-    Usage in rag-mode for reach prompt.
-    """
-    try:
-        resp = ollama.embed(model=embed_model, input=query)
-        q_emb = resp.get('embeddings') or resp.get('data', [])[0]['embeddings']
-        results = collection.query(query_embeddings=[q_emb], n_results=n_results)
-        return results['documents'][0]
-    except Exception as e:
-        print(f"  [!] RAG retrieval failed: {e}")
-        return []
-
-
-def build_rag_enriched_content(
-    report_dir: Path,
-    findings: List[Dict],
-    collection: chromadb.Collection,
-    lang: str = "en",
-    embed_model: str = "mxbai-embed-large",
-    n_results: int = 2,
-) -> str:
-    """
-    Build prompt with RAG-enchantment:
-    for each findings took from ChromaDB most relevant
-    fragment code and include these into prompt instead of fully source.
-
-    This mostly smarted that --include-sources:
-    RAG uses only code in security warnings.
-    This feature decrease token count with high relevant.
-    """
-    content = "# RAG-Enriched Security Analysis\n\n"
-    content += f"## Semgrep Findings ({len(findings)} total)\n\n"
-
-    if findings:
-        content += "| # | File | Line | Function | Rule |\n"
-        content += "|---|------|------|----------|------|\n"
-        for i, e in enumerate(findings, 1):
-            fn = e.get("function", "N/A")
-            rule = e['finding'].get('rule_id', 'N/A')
-            content += (
-                f"| {i} | {Path(e['finding']['file']).name} | {e['finding']['line']} "
-                f"| {fn} | {rule} |\n"
-            )
-        content += "\n"
-
-    content += "## Relevant Code Context (RAG)\n\n"
-    for i, entry in enumerate(findings, 1):
-        query = (
-            f"function {entry.get('function', '')} "
-            f"line {entry['finding']['line']} "
-            f"rule {entry['finding'].get('rule_id', '')}"
-        )
-        docs = retrieve_context(collection, query,
-                                n_results=n_results,
-                                embed_model=embed_model)
-        if docs:
-            content += f"### Finding #{i} — {entry.get('function', 'N/A')}\n"
-            for j, doc in enumerate(docs, 1):
-                # Берём только ±20 строк вокруг finding line из найденного документа
-                lines = doc.splitlines()
-                target = entry['finding']['line'] - 1
-                start = max(0, target - 15)
-                end   = min(len(lines), target + 15)
-                snippet = "\n".join(
-                    f"{k+1:4d} | {lines[k]}" for k in range(start, end)
-                )
-                content += f"```c\n{snippet}\n```\n\n"
-
-    content += (
-        "## Analysis Task\n"
-        "For each finding, using the code context above:\n"
-        "1. **Executive Summary** — vulnerability class, affected function\n"
-        "2. **Decision Table** — reachable? sanitized? Verdict\n"
-        "3. **Remediation** — concrete fix\n"
-        "4. **Conclusion** — risk level\n"
-    )
-    return content
 
 
 def _query_chroma(
@@ -944,158 +1015,6 @@ def send_to_llamacpp(
     out_path.write_text(analysis, encoding="utf-8")
     print(f"[+] llama-cpp analysis saved to {out_path.name}")
     return str(out_path)
-
-def _truncate(text: str, max_chars: int, label: str = "") -> str:
-    if len(text) <= max_chars:
-        return text
-    half = max_chars // 2
-    marker = f"\n\n... [{label} TRUNCATED {len(text):,} → {max_chars:,} chars] ...\n\n"
-    return text[:half] + marker + text[-half:]
-
-def simplify_dot_graph(dot_content: str, max_nodes: int = MAX_DOT_NODES, max_edges: int = MAX_DOT_EDGES) -> str:
-    try:
-        graphs = pydot.graph_from_dot_file(io.StringIO(dot_content))
-        if not graphs:
-            return dot_content[:1000] + "\n... [GRAPH TOO COMPLEX]"
-        
-        graph = graphs[0]
-        nodes = graph.get_nodes()
-        edges = graph.get_edges()
-        
-        if len(nodes) <= max_nodes and len(edges) <= max_edges:
-            return dot_content
-        
-        # Make simplified version
-        simplified = pydot.Dot(graph_type='digraph')
-        simplified.set_label(f"Simplified graph ({len(nodes)} nodes → {max_nodes})")
-        
-        # take first N nodes
-        for node in nodes[:max_nodes]:
-            simplified.add_node(node)
-        
-        # take only selected edges
-        selected_names = {n.get_name() for n in nodes[:max_nodes]}
-        edge_count = 0
-        for edge in edges:
-            if edge_count >= max_edges:
-                break
-            if edge.get_source() in selected_names and edge.get_destination() in selected_names:
-                simplified.add_edge(edge)
-                edge_count += 1
-        
-        return simplified.to_string()
-    except:
-        return dot_content[:2000] + "\n... [ERROR PARSING GRAPH]"
-
-def _build_report_content(
-    report_dir: Path, 
-    findings: List[Dict],
-    include_sources: bool = False,
-    max_dot_chars: int = 4_000,
-    max_src_chars: int = 3_000,
-    simplify_graphs: bool = True,
-    ) -> str:
-    content = "# Security Analysis Report\n\n"
-    # List all received files
-    content += "## Files Received\n\n"
-    for subdir in ["src", "callgraphs", "dot_slices"]:
-        content += f"### {subdir}\n"
-        for f in sorted((report_dir / subdir).glob("*")):
-            if f.is_file():
-                content += f"- {f.name}\n"
-        content += "\n"
-
-    # Semgrep findings table
-    content += "## Semgrep Findings\n\n"
-
-    if findings:
-        content += "| # | File | Line | Function | Rule |\n"
-        content += "|---|------|------|----------|------|\n"
-        for i, e in enumerate(findings, 1):
-            fn = e.get("function", "N/A")
-            rule = e['finding'].get('rule_id', 'N/A')
-            content += (
-                f"| {i} | {Path(e['finding']['file']).name} | {e['finding']['line']} "
-                f"| {fn} | {rule} |\n"
-            )
-        content += "\n"
-    else:
-        content += "_No findings to analyze._\n\n"
-
-    # Embed call graphs
-    cg_dir = report_dir / "callgraphs"
-    if cg_dir.exists():
-        dots = sorted(cg_dir.glob("*.dot"))
-        if dots:
-            content += "## Call Graphs\n\n"
-            per = max(max_dot_chars // len(dots), 800)
-            for cg in dots:
-                raw = cg.read_text(errors='ignore')
-                content += f"### {cg.name}\n```dot\n"
-                content += _truncate(raw, per, cg.name)
-                content += "\n```\n\n"
-
-    # Embed CFG slices
-    sl_dir = report_dir / "dot_slices"
-    if sl_dir.exists():
-        content += "## CFG Slices (Relevant Code Paths)\n\n"
-        dots = sorted(sl_dir.glob("*.dot"))
-        for sl in dots:
-            raw = sl.read_text(errors='ignore')
-            if simplify_graphs:
-                raw = simplify_dot_graph(raw, max_nodes=30, max_edges=50)
-            content += f"### {sl.name}\n```dot\n"
-            content += _truncate(raw, max_dot_chars // 2, sl.name)
-            content += "\n```\n\n"
-
-    # Embed source files
-    if include_sources:
-        src_d = report_dir / "src"
-        if src_d.exists():
-            srcs = list(src_d.glob("*"))
-            if srcs:
-                content += "## Source Files (Key Snippets)\n\n"
-                for src in srcs:
-                    raw = src.read_text(errors='ignore')
-                    # Show only found 
-                    lines = raw.splitlines()
-                    interesting_lines = set()
-                    for entry in findings:
-                        if Path(entry['finding']['file']).name == src.name:
-                            line_no = entry['finding']['line']
-                            start = max(0, line_no - 10)
-                            end = min(len(lines), line_no + 10)
-                            interesting_lines.update(range(start, end))
-                    
-                    if interesting_lines:
-                        snippet = []
-                        for i in sorted(interesting_lines):
-                            snippet.append(f"{i+1:4d} | {lines[i]}")
-                        content += f"### {src.name} (around findings)\n```c\n"
-                        content += "\n".join(snippet)
-                        content += "\n```\n\n"
-
-    # Analysis instructions
-    content += (
-        "## Analysis Task\n"
-        "For each finding, provide:\n"
-        "1. **Executive Summary** - vulnerability type and affected function\n"
-        "2. **Decision Table**\n\n"
-        "| # | Function | Reachable? | Sanitized? | Verdict |\n"
-        "|---|----------|------------|------------|---------|\n"
-    )
-
-    for i, entry in enumerate(findings, 1):
-        content += f"| {i} | {entry.get('function', 'N/A')} | ? | ? | ? |\n"
-
-    content += (
-        "\nWhere:\n"
-        "- **Reachable?** Can untrusted input reach this line?\n"
-        "- **Sanitized?** Any validation/checks before vulnerable code?\n"
-        "- **Verdict**: True Positive / False Positive / Manual Review\n\n"
-        "3. **Conclusion** - Overall risk severity and remediation priorities\n"
-    )
-    return content
 
 # ---------------------------------------------------------------------------
 # GPT backend
